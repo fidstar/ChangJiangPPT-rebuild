@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+_dev/
+_publish/
+icon.ico
+config.json
+settings.json
+.login_profile_*
+upstream/
