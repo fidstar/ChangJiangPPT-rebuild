@@ -6,6 +6,8 @@ build/
 dist/
 _dev/
 _publish/
+output/
+/[0-9]*/
 icon.ico
 config.json
 settings.json
