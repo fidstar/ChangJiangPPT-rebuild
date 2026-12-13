@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""打包脚本：生成图标并用 PyInstaller 打包为单文件 exe。"""
+"""用 PyInstaller 打包 Windows exe 或 macOS app。"""
 import os
 import subprocess
 import sys
@@ -25,27 +25,34 @@ def make_icon(path: Path):
     for x, y in tri:
         d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 255, 255, 245))
 
-    img.save(path, format="ICO",
-             sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
+    if path.suffix == ".icns":
+        img.save(path, format="ICNS")
+    else:
+        img.save(path, format="ICO",
+                 sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
 
 
 def main():
-    icon = ROOT / "icon.ico"
+    is_mac = sys.platform == "darwin"
+    cache = ROOT / "_dev" / "pyi_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    icon = cache / ("icon.icns" if is_mac else "icon.ico")
     make_icon(icon)
 
     # 打包缓存与临时文件全部落在工作区内，不占用 C 盘
-    os.environ["PYINSTALLER_CONFIG_DIR"] = str(ROOT / "_dev" / "pyi_cache")
-    (ROOT / "_dev" / "pyi_cache").mkdir(parents=True, exist_ok=True)
+    os.environ["PYINSTALLER_CONFIG_DIR"] = str(cache)
 
     cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--noconfirm", "--clean", "--onefile", "--windowed",
+        "--noconfirm", "--clean", "--onedir" if is_mac else "--onefile", "--windowed",
         "--name", APP_NAME,
         "--icon", str(icon),
         "--distpath", str(ROOT / "dist"),
         "--workpath", str(ROOT / "build"),
         "--specpath", str(ROOT / "build"),
     ]
+    if is_mac:
+        cmd += ["--osx-bundle-identifier", "com.changjiangppt.downloader"]
     for m in [
         "tkinter", "playwright",
         "PyQt5.QtWebEngineWidgets", "PyQt5.QtWebEngineCore", "PyQt5.QtQml",

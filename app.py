@@ -17,7 +17,8 @@ import hashlib
 import shutil
 import threading
 import subprocess
-from pathlib import Path
+import unicodedata
+from pathlib import Path, PureWindowsPath
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
@@ -46,12 +47,17 @@ from PyQt5.QtSvg import QSvgRenderer
 # ============================ 路径与配置 ============================
 
 def _app_dir():
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        app_dir = Path.home() / "Library" / "Application Support" / "ChangJiangPPT"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        return app_dir
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 
 APP_DIR = _app_dir()
+DEFAULT_OUTPUT_DIR = Path.home() / "Downloads" if sys.platform == "darwin" else APP_DIR / "output"
 
 
 def _data_dir():
@@ -98,6 +104,12 @@ def _free_port():
 
 def _find_browser():
     """查找本机 Chrome / Edge"""
+    if sys.platform == "darwin":
+        for name in ("Google Chrome", "Microsoft Edge"):
+            for base in (Path("/Applications"), Path.home() / "Applications"):
+                executable = base / f"{name}.app" / "Contents" / "MacOS" / name
+                if executable.is_file():
+                    return str(executable)
     for exe in ("Google/Chrome/Application/chrome.exe",
                 "Microsoft/Edge/Application/msedge.exe"):
         for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
@@ -382,10 +394,9 @@ class Engine:
         """过滤文件名中的非法字符"""
         return "".join(c if c not in r'\/:*?"<>|' else "_" for c in s).strip()
 
-    def run(self, cid, odir, prog, log):
+    def run(self, cid, d, prog, log):
         """主下载流程：扫描课件 → 并发下载幻灯片 → 合成 PDF"""
         self.s = self.mk(cid)
-        d = Path(odir) / cid
         d.mkdir(parents=True, exist_ok=True)
         cf = d / ".dl.json"
         hf_ = d / ".hash.json"
@@ -1918,10 +1929,10 @@ class MainWindow(QWidget):
         oh.addWidget(lab)
         self._od = QLineEdit()
         self._od.setFixedHeight(38)
-        self._od.setText(str(APP_DIR / "output"))
+        self._od.setText(str(DEFAULT_OUTPUT_DIR))
         self._od.setCursorPosition(0)
         self._od.setStyleSheet("font-size: 12px;")
-        self._od.setToolTip(str(APP_DIR / "output"))
+        self._od.setToolTip(str(DEFAULT_OUTPUT_DIR))
         oh.addWidget(self._od, 1)
         browse = FButton("浏览", "folder", "secondary", height=38, icon_size=15)
         browse.setFixedWidth(96)
@@ -2112,7 +2123,7 @@ QToolTip {{ background: {t.tooltip_bg}; color: {t.tooltip_text}; border: 1px sol
             row = CourseRow(nm, cid)
             row.apply_theme(self.t)
             row.toggled.connect(lambda _v: self._update_count())
-            row.open_requested.connect(lambda n=nm, i=cid: self._open_course(n, i))
+            row.open_requested.connect(lambda r=row: self._open_course(r))
             self._course_layout.addWidget(row)
             self._rows.append(row)
         self._course_layout.addStretch(1)
@@ -2150,12 +2161,35 @@ QToolTip {{ background: {t.tooltip_bg}; color: {t.tooltip_text}; border: 1px sol
         self._detail_layout.addWidget(lab)
         self._detail_layout.addStretch(1)
 
-    def _open_course(self, name, cid):
+    def _output_dir(self):
+        value = self._od.text().strip()
+        return Path(value).expanduser() if value else DEFAULT_OUTPUT_DIR
+
+    def _course_dir(self, row):
+        root = self._output_dir()
+
+        def folder_name(course):
+            name = self.eng.saf("".join(c if ord(c) >= 32 else "_" for c in course.name))
+            name = name.lstrip(".").strip().rstrip(". ")
+            if sys.platform == "win32" and PureWindowsPath(name).is_reserved():
+                name = f"_{name}"
+            return name or f"课程 {course.cid}"
+
+        name = folder_name(row)
+        key = unicodedata.normalize("NFD", name).casefold()
+        if any(other.cid != row.cid and
+               unicodedata.normalize("NFD", folder_name(other)).casefold() == key
+               for other in self._rows):
+            name = f"{name} ({row.cid})"
+        return root / name
+
+    def _open_course(self, row):
         if self._busy:
             self.toast("下载进行中，请结束后再查看详情", "error")
             return
         self._detail_token += 1
         token = self._detail_token
+        name = row.name
         fm = QFontMetrics(ui_font(22, QFont.DemiBold))
         self._detail_title.setText(fm.elidedText(name, Qt.ElideRight, 360))
         self._detail_title.setToolTip(name)
@@ -2163,15 +2197,14 @@ QToolTip {{ background: {t.tooltip_bg}; color: {t.tooltip_text}; border: 1px sol
         self._clear_detail()
         self._detail_empty("正在读取课件…")
         self._stack.setCurrentIndex(1)
-        odir = self._od.text().strip() or str(APP_DIR / "output")
         threading.Thread(target=self._detail_worker,
-                         args=(cid, name, token, odir), daemon=True).start()
+                         args=(row.cid, token, self._course_dir(row)), daemon=True).start()
 
     def _back_to_courses(self):
         self._detail_token += 1
         self._stack.setCurrentIndex(0)
 
-    def _detail_worker(self, cid, name, token, odir):
+    def _detail_worker(self, cid, token, base):
         items = []
         err = ""
         try:
@@ -2179,7 +2212,6 @@ QToolTip {{ background: {t.tooltip_bg}; color: {t.tooltip_text}; border: 1px sol
                 self.eng.detect()
             self.eng.s = self.eng.mk()
             lessons = self.eng.lessons(cid)
-            base = Path(odir) / cid
             for lesson in lessons:
                 lid = lesson.get("courseware_id", "")
                 lt = lesson.get("title", "?")
@@ -2210,7 +2242,7 @@ QToolTip {{ background: {t.tooltip_bg}; color: {t.tooltip_text}; border: 1px sol
         self._detail_layout.addStretch(1)
 
     def _browse(self):
-        d = QFileDialog.getExistingDirectory(self, "选择保存目录", self._od.text() or str(APP_DIR))
+        d = QFileDialog.getExistingDirectory(self, "选择保存目录", str(self._output_dir()))
         if d:
             self._od.setText(d)
             self._od.setCursorPosition(0)
@@ -2537,12 +2569,11 @@ QToolTip {{ background: {t.tooltip_bg}; color: {t.tooltip_text}; border: 1px sol
                 self._append_log("[已暂停]")
             return
 
-        sel = [r.cid for r in self._rows if r.is_checked()]
+        sel = [(r.cid, self._course_dir(r)) for r in self._rows if r.is_checked()]
         if not sel:
             self.toast("请先勾选要下载的课程", "error")
             return
 
-        odir = self._od.text().strip() or str(APP_DIR / "output")
         self._busy = True
         self.eng.stop = False
         self.eng.pause = False
@@ -2552,15 +2583,15 @@ QToolTip {{ background: {t.tooltip_bg}; color: {t.tooltip_text}; border: 1px sol
         self._prog_status.setText("准备中…")
         self._prog_meta.setText("")
         self._set_running_state()
-        threading.Thread(target=self._download_worker, args=(sel, odir), daemon=True).start()
+        threading.Thread(target=self._download_worker, args=(sel,), daemon=True).start()
 
-    def _download_worker(self, sel, odir):
+    def _download_worker(self, sel):
         try:
-            for c in sel:
+            for c, course_dir in sel:
                 if self.eng.stop:
                     break
                 self.log_sig.emit(f"--- 课堂 {c} ---")
-                self.eng.run(c, odir, self._prog_cb, self._log_cb)
+                self.eng.run(c, course_dir, self._prog_cb, self._log_cb)
         except Exception as e:
             self.log_sig.emit(f"[错误] {e}")
         self.done_sig.emit()
